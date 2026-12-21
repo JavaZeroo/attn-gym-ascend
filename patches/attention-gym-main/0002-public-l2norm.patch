@@ -1,0 +1,200 @@
+diff --git a/attn_gym/linear/_l2norm.py b/attn_gym/linear/_l2norm.py
+new file mode 100644
+index 00000000..5ecdc4e6
+--- /dev/null
++++ b/attn_gym/linear/_l2norm.py
+@@ -0,0 +1,64 @@
++# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
++
++"""Row normalization shared by linear attention training paths."""
++
++from __future__ import annotations
++
++from collections.abc import Mapping
++
++import torch
++
++from attn_gym._backends.autotune import should_autotune
++from attn_gym._cu_seqlens import validate_packed_offsets
++from attn_gym.backends import get_device_backend
++from attn_gym.linear.types import L2NORM_OPTION_SPEC, L2NormKernelOptions
++from attn_gym.types import validate_kernel_options
++
++
++def l2norm(
++    x: torch.Tensor,
++    eps: float = 1e-6,
++    *,
++    cu_seqlens: torch.Tensor | None = None,
++    kernel_options: L2NormKernelOptions | Mapping[str, object] | None = None,
++) -> torch.Tensor:
++    """Normalize rows, optionally stopping at a packed device endpoint.
++
++    With ``cu_seqlens``, only rows before ``cu_seqlens[-1]`` are defined in the
++    output and input gradient. Packed callers must hide the inactive suffix from
++    later consumers and parameter reductions.
++
++    Registered device handlers receive the original kernel options. For the built-in CUDA path,
++    ``kernel_options={"autotune": True}`` (default) benchmarks backward tile configurations.
++    ``"autotune": False`` or ``"batch_invariant": True`` launches one fixed
++    configuration, so the input gradient is reproducible across processes and autotune cache
++    states. The forward never autotunes, and it reduces each row in a fixed
++    order, so a row's output bits do not depend on the token count, head count, or
++    ``cu_seqlens`` shape that select its launch config.
++    """
++    if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
++        raise TypeError("l2norm requires float16, bfloat16, or float32 input")
++    if x.ndim != 4:
++        raise ValueError(f"x must have shape [B, T, H, D], got {tuple(x.shape)}")
++    if x.shape[-1] < 1:
++        raise ValueError(f"x must have a nonempty final dimension, got {tuple(x.shape)}")
++    if x.numel() == 0:
++        raise ValueError(f"x must contain at least one row, got {tuple(x.shape)}")
++    if cu_seqlens is not None:
++        if x.shape[0] != 1:
++            raise ValueError("cu_seqlens require packed x with batch size one")
++        validate_packed_offsets(cu_seqlens, x.device)
++    handler = get_device_backend("l2norm", x.device.type)
++    if handler is not None:
++        return handler(x, eps, cu_seqlens=cu_seqlens, kernel_options=kernel_options)
++
++    options = validate_kernel_options(kernel_options, L2NORM_OPTION_SPEC, op_name="l2norm")
++    autotune = options["autotune"] and not options["batch_invariant"]
++    if not x.is_cuda:
++        raise ValueError("l2norm requires a CUDA tensor")
++    from attn_gym.linear.kda.fwd.triton.l2norm_fwd import _L2Norm
++
++    return _L2Norm.apply(x, eps, cu_seqlens, should_autotune(autotune))
++
++
++__all__ = ["l2norm"]
+diff --git a/attn_gym/linear/kda/__init__.py b/attn_gym/linear/kda/__init__.py
+index e0b9ae41..cd302dce 100644
+--- a/attn_gym/linear/kda/__init__.py
++++ b/attn_gym/linear/kda/__init__.py
+@@ -12,6 +12,7 @@ and the naive oracles in
+ ``attn_gym.linear.kda.naive`` serve ``impl="reference"``.
+ """
+ 
++from attn_gym.linear._l2norm import l2norm
+ from attn_gym.linear._lazy import lazy_exports
+ from attn_gym.linear.kda.api import (
+     KernelOptions,
+@@ -35,7 +36,6 @@ from attn_gym.linear.kda.masking import (
+ 
+ # Note: Lazy Imports (see attn_gym/linear/__init__.py)
+ _BACKEND_EXPORTS = {
+-    "l2norm": "attn_gym.linear.kda.fwd.triton.l2norm_fwd",
+     # Staged primitives around the affine state boundary (stages.py) and the all-gather recipe
+     # over them. Ownership plans live in attn_gym.linear.context_parallel.
+     "ChunkKDASaved": "attn_gym.linear.kda.stages",
+@@ -61,6 +61,7 @@ __all__ = sorted(  # noqa: PLE0605 -- backend exports resolve lazily
+         "active_token_mask",
+         "bound_gate",
+         "chunk_kda",
++        "l2norm",
+         "copy_replay_tails",
+         "mask_inactive_token_gradients",
+         "mask_inactive_tokens",
+diff --git a/attn_gym/linear/kda/fwd/triton/l2norm_fwd.py b/attn_gym/linear/kda/fwd/triton/l2norm_fwd.py
+index dbd0d18b..abf43738 100644
+--- a/attn_gym/linear/kda/fwd/triton/l2norm_fwd.py
++++ b/attn_gym/linear/kda/fwd/triton/l2norm_fwd.py
+@@ -9,9 +9,7 @@ import triton.language as tl
+ from attn_gym._backends.arch import get_device_properties
+ from attn_gym._backends.autotune import should_autotune
+ from attn_gym._backends.triton.utils import fixed_tree_sum, ptr_offset
+-from attn_gym._cu_seqlens import validate_packed_offsets
+-from attn_gym.linear.types import L2NORM_OPTION_SPEC, L2NormKernelOptions
+-from attn_gym.types import validate_kernel_options
++from attn_gym.linear._l2norm import l2norm
+ 
+ # A Triton pointer does not carry tensor shape or stride metadata. The registered-operator
+ # boundary keeps runtime stride tuples opaque to Dynamo while preserving ptr_offset indexing.
+@@ -272,43 +270,4 @@ class _L2Norm(torch.autograd.Function):
+         return _l2norm_bwd_op(x, rstd, d_output, cu_seqlens, autotune=autotune), None, None, None
+ 
+ 
+-def l2norm(
+-    x: torch.Tensor,
+-    eps: float = 1e-6,
+-    *,
+-    cu_seqlens: torch.Tensor | None = None,
+-    kernel_options: L2NormKernelOptions | None = None,
+-) -> torch.Tensor:
+-    """Normalize rows, optionally stopping at a packed device endpoint.
+-
+-    With ``cu_seqlens``, only rows before ``cu_seqlens[-1]`` are defined in the
+-    output and input gradient. Packed callers must hide the inactive suffix from
+-    later consumers and parameter reductions.
+-
+-    ``kernel_options={"autotune": True}`` (default) benchmarks backward tile configurations.
+-    ``"autotune": False`` or ``"batch_invariant": True`` launches one fixed
+-    configuration, so the input gradient is reproducible across processes and autotune cache
+-    states. The forward never autotunes, and it reduces each row in a fixed
+-    order, so a row's output bits do not depend on the token count, head count, or
+-    ``cu_seqlens`` shape that select its launch config.
+-    """
+-    options = validate_kernel_options(kernel_options, L2NORM_OPTION_SPEC, op_name="l2norm")
+-    autotune = options["autotune"] and not options["batch_invariant"]
+-    if not x.is_cuda:
+-        raise ValueError("l2norm requires a CUDA tensor")
+-    if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+-        raise TypeError("l2norm requires float16, bfloat16, or float32 input")
+-    if x.ndim != 4:
+-        raise ValueError(f"x must have shape [B, T, H, D], got {tuple(x.shape)}")
+-    if x.shape[-1] < 1:
+-        raise ValueError(f"x must have a nonempty final dimension, got {tuple(x.shape)}")
+-    if x.numel() == 0:
+-        raise ValueError(f"x must contain at least one row, got {tuple(x.shape)}")
+-    if cu_seqlens is not None:
+-        if x.shape[0] != 1:
+-            raise ValueError("cu_seqlens require packed x with batch size one")
+-        validate_packed_offsets(cu_seqlens, x.device)
+-    return _L2Norm.apply(x, eps, cu_seqlens, should_autotune(autotune))
+-
+-
+ __all__ = ["l2norm"]
+diff --git a/docs/developers/external-backends.md b/docs/developers/external-backends.md
+index 9521c131..4a3c368f 100644
+--- a/docs/developers/external-backends.md
++++ b/docs/developers/external-backends.md
+@@ -72,6 +72,7 @@ Handlers are invoked with a fixed call shape after shared semantic validation:
+ - **`chunk_gdn`:** `handler(q, k, v, gate, beta, initial_state, *, cu_seqlens, scale, output_final_state, kernel_options)`
+ - **`chunk_kda`:** `handler(q, k, v, gate, beta, initial_state, *, cu_seqlens, scale, output_final_state, fastmath, kernel_options)`
+ - **`gate_transform`** (including `bound_gate`) calls `handler(raw_gate, A_log, dt_bias, *, kind, lower_bound, fastmath, kernel_options)`. The kind is a string and softplus has no lower bound (`None`).
++- **`l2norm`** calls `handler(x, eps, *, cu_seqlens, kernel_options)`. It has no `impl` switch and always consults the registry.
+ 
+ `scale` is resolved to a float, `gate` / `beta` / `initial_state` arrive uncast, and
+ `kernel_options` is the original mapping or `None` (not a CUDA-normalized options object).
+diff --git a/test/test_device_backend_registry.py b/test/test_device_backend_registry.py
+index 29ccff34..fd307bd7 100644
+--- a/test/test_device_backend_registry.py
++++ b/test/test_device_backend_registry.py
+@@ -195,3 +195,26 @@ def test_gate_dispatch_covers_bound_gate():
+         bound_gate(raw, a_log, bias, impl="reference", kernel_options=options)
+     assert bound_gate(raw, a_log, bias, impl="reference") is not raw
+     assert len(calls) == 2
++
++
++def test_l2norm_dispatch_without_triton():
++    from attn_gym.linear import l2norm
++
++    x = torch.randn(1, 5, 2, 4)
++    offsets = torch.tensor([0, 2, 5], dtype=torch.int32)
++    options = {"vendor_option": True}
++
++    def handler(tensor, eps, *, cu_seqlens, kernel_options):
++        assert eps == 0.001
++        assert cu_seqlens is offsets and kernel_options is options
++        return tensor
++
++    backends.register_device_backend("l2norm", "cpu", handler)
++    assert l2norm(x, 0.001, cu_seqlens=offsets, kernel_options=options) is x
++    with pytest.raises(ValueError, match="shape"):
++        l2norm(x[0])
++    with pytest.raises(ValueError, match="int32"):
++        l2norm(x, cu_seqlens=offsets.long())
++    backends.unregister_device_backend("l2norm", "cpu")
++    with pytest.raises(ValueError, match="CUDA"):
++        l2norm(x)

@@ -1,0 +1,81 @@
+diff --git a/tests/unit_tests/cpu/models/deepseek_v4/test_deepseek_v4_dsa.py b/tests/unit_tests/cpu/models/deepseek_v4/test_deepseek_v4_dsa.py
+index e51fb8b207..7333779e9f 100644
+--- a/tests/unit_tests/cpu/models/deepseek_v4/test_deepseek_v4_dsa.py
++++ b/tests/unit_tests/cpu/models/deepseek_v4/test_deepseek_v4_dsa.py
+@@ -17,6 +17,7 @@ from torchtitan.models.common.aux_loss import AuxLoss
+ from torchtitan.models.deepseek_v4.attention import (
+     CompressedSparseAttention,
+     DeepSeekV4CompressedSparseAttentionMetadata,
++    SlidingWindowAttention,
+ )
+ from torchtitan.models.deepseek_v4.compressor import (
+     compressed_gather_indices,
+@@ -71,6 +72,28 @@ class TestIndexerSelect(unittest.TestCase):
+ 
+ 
+ class TestDSVPackedDocuments(unittest.TestCase):
++    def test_sliding_window_implementation_selection(self):
++        q = torch.randn(4, 2, 16)
++        kv = torch.randn(4, 16)
++        sink = torch.zeros(2)
++        for impl in (None, "reference", "fused"):
++            with self.subTest(impl=impl):
++                config = SlidingWindowAttention.Config(
++                    window_size=3,
++                    compress_ratio=0,
++                    softmax_scale=0.25,
++                    gather_attn_impl=impl,
++                )
++                metadata = config.build_attention_metadata(torch.tensor([0, 1, 0, 1]))
++                layer = config.build()
++                with patch(
++                    "torchtitan.models.deepseek_v4.attention.gather_attn",
++                    return_value=(q.transpose(0, 1).unsqueeze(0), None),
++                ) as gather:
++                    output = layer(q, kv, sink, attention_metadata=metadata)
++                self.assertEqual(gather.call_args.kwargs["impl"], impl or "reference")
++                torch.testing.assert_close(output, q)
++
+     def setUp(self):
+         self.enterContext(patch.dict(AuxLoss._group_counts, clear=True))
+         self.enterContext(patch.dict(AuxLoss.group_acc, clear=True))
+diff --git a/torchtitan/models/deepseek_v4/attention.py b/torchtitan/models/deepseek_v4/attention.py
+index beafbc95a5..7b6ce0196b 100644
+--- a/torchtitan/models/deepseek_v4/attention.py
++++ b/torchtitan/models/deepseek_v4/attention.py
+@@ -5,6 +5,7 @@
+ # LICENSE file in the root directory of this source tree.
+ 
+ from dataclasses import dataclass, replace
++from typing import Literal
+ 
+ import spmd_types as spmd
+ import torch
+@@ -68,6 +69,9 @@ class DSV4InnerAttention(InnerAttention):
+         compress_ratio: int
+         softmax_scale: float
+         aux_loss: SparseIndexerLoss.Config | None = None
++        # An explicit choice lets external backends opt into supported layers.
++        # None preserves the existing per-device default.
++        gather_attn_impl: Literal["fused", "reference"] | None = None
+ 
+         def build_attention_metadata(
+             self,
+@@ -126,6 +130,7 @@ class DSV4InnerAttention(InnerAttention):
+         self.window_size = config.window_size
+         self.compress_ratio = config.compress_ratio
+         self.softmax_scale = config.softmax_scale
++        self.gather_attn_impl = config.gather_attn_impl
+         self.aux_loss = config.aux_loss.build() if config.aux_loss is not None else None
+ 
+     def _gather_attn(
+@@ -161,7 +166,8 @@ class DSV4InnerAttention(InnerAttention):
+                 cu_seqlens=cu_seqlens,
+                 cu_seqlens_k=cu_seqlens_k,
+                 scale=self.softmax_scale,
+-                impl="fused" if q_THD.device.type == "cuda" else "reference",
++                impl=self.gather_attn_impl
++                or ("fused" if q_THD.device.type == "cuda" else "reference"),
+                 return_aux=AuxRequest(lse=aux_loss is not None),
+             )
+             out_THD = out_1HTD.squeeze(0).transpose(0, 1)

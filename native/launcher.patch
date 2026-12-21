@@ -1,0 +1,88 @@
+diff --git a/src/attn_gym_ascend_ops.cpp b/src/attn_gym_ascend_ops.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a28d522ec99f309013075cb371a50cec92570c5
+--- /dev/null
++++ b/src/attn_gym_ascend_ops.cpp
+@@ -0,0 +1,11 @@
++#include <torch/csrc/stable/library.h>
++
++#include "adapter/stable_chunk_kda_bwd.cpp"
++
++STABLE_TORCH_LIBRARY(attn_gym_ascend, m) {
++  m.def(kSchemaChunkKdaBwd);
++}
++
++STABLE_TORCH_LIBRARY_IMPL(attn_gym_ascend, CompositeExplicitAutograd, m) {
++  m.impl("chunk_kda_bwd", &fla_npu_stable::stable::boxed_adapter<run_chunk_kda_bwd>);
++}
+diff --git a/src/adapter/stable_chunk_kda_bwd.cpp b/src/adapter/stable_chunk_kda_bwd.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e10f07e96777457d6e62b09de855988acc7c6fd
+--- /dev/null
++++ b/src/adapter/stable_chunk_kda_bwd.cpp
+@@ -0,0 +1,65 @@
++// Adapted from flash-linear-attention-npu's stable_chunk_kda_bwd.cpp.
++// The public Attention Gym contract supplies an already-transformed gate.
++
++#include "stable/at_facade.h"
++#include "stable/boxed.h"
++#include "stable/exec.h"
++
++#include <optional>
++#include <tuple>
++
++namespace {
++using torch::stable::Tensor;
++using fla_npu_stable::stable::CStrArg;
++using fla_npu_stable::stable::TensorMeta;
++using fla_npu_stable::stable::allocate_sizes;
++using fla_npu_stable::stable::int_array;
++using fla_npu_stable::stable::meta_of;
++using fla_npu_stable::stable::nd_logical_out_tensor;
++using fla_npu_stable::stable::nd_optional_tensor;
++using fla_npu_stable::stable::nd_tensor;
++using fla_npu_stable::stable::scalar;
++
++constexpr const char* kSchemaChunkKdaBwd =
++    "chunk_kda_bwd(Tensor q, Tensor k, Tensor v, Tensor beta, Tensor gk, "
++    "Tensor Aqk, Tensor Akk, Tensor w, Tensor qg, Tensor kg, Tensor v_new, "
++    "Tensor h, Tensor d_o, Tensor raw_g, Tensor? cu_seqlens, "
++    "Tensor? chunk_indices, float scale, int chunk_size, int layout, int stream) "
++    "-> (Tensor, Tensor, Tensor, Tensor, Tensor)";
++
++std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> run_chunk_kda_bwd(
++    Tensor q, Tensor k, Tensor v, Tensor beta, Tensor gk, Tensor Aqk, Tensor Akk,
++    Tensor w, Tensor qg, Tensor kg, Tensor v_new, Tensor h, Tensor d_o, Tensor raw_g,
++    std::optional<Tensor> cu_seqlens, std::optional<Tensor> chunk_indices,
++    double scale, int64_t chunk_size, int64_t layout, int64_t stream) {
++  if (layout != 3) {
++    throw std::invalid_argument("attn_gym_ascend chunk_kda_bwd requires packed NTD inputs");
++  }
++  const TensorMeta q_meta = meta_of(q);
++  Tensor dq = allocate_sizes(q_meta.sizes, q_meta.scalar_type, q_meta);
++  Tensor dk = allocate_sizes(meta_of(k).sizes, meta_of(k).scalar_type, q_meta);
++  Tensor dv = allocate_sizes(meta_of(v).sizes, meta_of(v).scalar_type, q_meta);
++  Tensor db = allocate_sizes(meta_of(beta).sizes, meta_of(beta).scalar_type, q_meta);
++  Tensor dg = allocate_sizes(meta_of(raw_g).sizes, meta_of(raw_g).scalar_type, q_meta);
++  Tensor a_log = allocate_sizes({q_meta.sizes[0]}, 6, q_meta);
++
++  FLA_STABLE_EXEC(
++      "aclnnChunkKdaBwdV2", q_meta, stream, nd_tensor(q_meta),
++      nd_tensor(meta_of(k)), nd_tensor(meta_of(v)), nd_tensor(meta_of(beta)),
++      nd_tensor(meta_of(gk)), nd_tensor(meta_of(Aqk)), nd_tensor(meta_of(Akk)),
++      nd_tensor(meta_of(w)), nd_tensor(meta_of(qg)), nd_tensor(meta_of(kg)),
++      nd_tensor(meta_of(v_new)), nd_tensor(meta_of(h)), nd_tensor(meta_of(d_o)),
++      nd_tensor(meta_of(raw_g)), nd_tensor(meta_of(a_log)),
++      nd_optional_tensor(std::nullopt), nd_optional_tensor(std::nullopt),
++      nd_optional_tensor(std::nullopt), int_array(cu_seqlens), int_array(chunk_indices),
++      scalar(scale), scalar(chunk_size), scalar(true), scalar(false), scalar(-5.0),
++      scalar(true), scalar(true), scalar(false), nd_optional_tensor(std::nullopt),
++      nd_optional_tensor(std::nullopt), nd_optional_tensor(std::nullopt),
++      CStrArg("NTD"), scalar(false), scalar(false), nd_logical_out_tensor(meta_of(dq)),
++      nd_logical_out_tensor(meta_of(dk)), nd_logical_out_tensor(meta_of(dv)),
++      nd_logical_out_tensor(meta_of(db)), nd_logical_out_tensor(meta_of(dg)),
++      nd_logical_out_tensor(TensorMeta()), nd_logical_out_tensor(TensorMeta()),
++      nd_logical_out_tensor(TensorMeta()));
++  return std::make_tuple(dq, dk, dv, db, dg);
++}
++}  // namespace

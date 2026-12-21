@@ -1,0 +1,57 @@
+diff --git a/tests/unit_tests/cpu/models/common/test_optional_imports.py b/tests/unit_tests/cpu/models/common/test_optional_imports.py
+index eb7c00d1b6..8021c74e40 100644
+--- a/tests/unit_tests/cpu/models/common/test_optional_imports.py
++++ b/tests/unit_tests/cpu/models/common/test_optional_imports.py
+@@ -92,7 +92,7 @@ sparse = ModuleType("sparse_backend")
+ linear.l2norm = object()
+ sparse.gather_attn = object()
+ modules = {
+-    "attn_gym.linear.kda.fwd.triton.l2norm_fwd": linear,
++    "attn_gym.linear": linear,
+     "attn_gym.sparse.gather_attn": sparse,
+ }
+ requests = []
+diff --git a/torchtitan/models/common/attention/kda.py b/torchtitan/models/common/attention/kda.py
+index 28f16ec89b..788065a9f5 100644
+--- a/torchtitan/models/common/attention/kda.py
++++ b/torchtitan/models/common/attention/kda.py
+@@ -117,9 +117,6 @@ class KDAKernel(Module):
+         dt_bias_HK: torch.Tensor,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+         """Apply the preprocessing shared by local and CP KDA cores."""
+-        if not q_1THK.is_cuda:
+-            raise RuntimeError("Attention Gym KDA requires CUDA tensors.")
+-
+         gate_1THK = bound_gate(
+             raw_gate_1THK,
+             # A no-op unless the master weights are bf16 (preserve_dtype_params
+diff --git a/torchtitan/models/common/attn_gym.py b/torchtitan/models/common/attn_gym.py
+index f1dbfee9ff..543984585e 100644
+--- a/torchtitan/models/common/attn_gym.py
++++ b/torchtitan/models/common/attn_gym.py
+@@ -17,6 +17,7 @@ if TYPE_CHECKING:
+     from attn_gym.linear import (
+         chunk_gdn,
+         KernelOptions,
++        l2norm,
+         paged_chunk_gdn,
+         recurrent_gdn,
+         recurrent_gdn_decode,
+@@ -40,7 +41,7 @@ if TYPE_CHECKING:
+         recurrent_kda_decode,
+     )
+     from attn_gym.linear.kda.context_parallel import context_parallel_kda
+-    from attn_gym.linear.kda.fwd.triton.l2norm_fwd import _L2Norm, l2norm
++    from attn_gym.linear.kda.fwd.triton.l2norm_fwd import _L2Norm
+     from attn_gym.linear.kda.impl.fused import _ChunkKDA
+     from attn_gym.linear.kda.impl.warpdrive import ChunkKdaWarpdrive
+     from attn_gym.linear.kda.masking import _MaskRows
+@@ -127,7 +128,7 @@ _EXPORTS = {
+     "gate_transform": "attn_gym.linear._delta_rule.gate",
+     "gather_attn": "attn_gym.sparse.gather_attn",
+     "KernelOptions": "attn_gym.linear",
+-    "l2norm": "attn_gym.linear.kda.fwd.triton.l2norm_fwd",
++    "l2norm": "attn_gym.linear",
+     "lightning_indexer": "attn_gym.sparse",
+     "PagedKV": "attn_gym.sparse",
+     "paged_lightning_indexer": "attn_gym.sparse",

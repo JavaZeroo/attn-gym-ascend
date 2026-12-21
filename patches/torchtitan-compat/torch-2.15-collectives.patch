@@ -1,0 +1,15 @@
+diff --git a/torchtitan/models/qwen3_8_flash_next/row_sharded_embedding.py b/torchtitan/models/qwen3_8_flash_next/row_sharded_embedding.py
+index 80cff62b48daa70ffac4d8129f4930e54ee12bd1..5012022c3b8a9a6df9145ce4d614a68a4886875c 100644
+--- a/torchtitan/models/qwen3_8_flash_next/row_sharded_embedding.py
++++ b/torchtitan/models/qwen3_8_flash_next/row_sharded_embedding.py
+@@ -16,9 +16,9 @@ import spmd_types as spmd
+ import torch
+ import torch.nn.functional as F
+ from spmd_types import rules
++from torch.distributed._functional_collectives import all_to_all_single, wait_tensor
+ 
+ from torch.distributed.device_mesh import DeviceMesh
+-from torch.distributed.functional_collectives import all_to_all_single, wait_tensor
+ from torch.distributed.tensor import DTensor
+ from torch.export import register_dataclass
+ 

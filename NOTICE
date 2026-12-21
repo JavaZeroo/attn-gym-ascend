@@ -1,0 +1,61 @@
+attn-gym-ascend
+
+The original plugin code is distributed under the BSD 3-Clause License
+in LICENSE. Preserve individual file notices and the terms below. This is
+an independent project. Names identify dependencies and code sources only.
+
+* The Python adapters and local operators build on Ascend/torchtitan-ascend
+  at 3250b40e724aeca9f843556b9bd5cd4744025f3f (GDN and sliding windows)
+  and 400b991bd2dee0861eb0cb7bc9185fea4e84a42e (local operators, GDN,
+  short convolution and tests).
+  The gather logic in attn_gym_ascend/ops/sparse.py includes code from
+  torchtitan_ascend/models/kimi_k3_1/dsa.py.
+  Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+  https://gitcode.com/Ascend/torchtitan-ascend
+  LICENSES/TorchTitan-Ascend-BSD-3-Clause.txt
+
+* Attention Gym patches and reference interfaces are based on
+  https://github.com/meta-pytorch/attention-gym/tree/240512c54ca16a33be20aef43366cf50e45e204e
+  LICENSES/Attention-Gym-BSD-3-Clause.txt
+  Copyright (c) 2025 Meta Platforms, Inc. and affiliates.
+  Applies to changes and extracts from these files in attn_gym/linear/:
+    _delta_rule/gate.py
+    kda/__init__.py
+    kda/api.py
+    kda/gate.py
+    short_conv/api.py
+    short_conv/validation.py
+  The L2 normalization split retains the notice for Songlin Yang and Yu Zhang.
+
+* TorchTitan patches, adapters and model examples refer to
+  https://github.com/pytorch/torchtitan/tree/429b33b9fac14323c097771dfaa0ab11d246e1b7
+  LICENSES/TorchTitan-BSD-3-Clause.txt
+
+* The KDA kernel and launcher patches modify flash-linear-attention-npu
+  at 206898bc190552b7d59d1a3e8c1984a55fffba0c. Files with specific terms
+  retain those terms. The ABI checker patch targets the GDN build at
+  f48ffa591cc87415a567a42461e495d5a116a8da. For the changes in
+  native/kda.patch under fla/ops/ascendc/kda/:
+  Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
+    chunk_kda_bwd/op_host/op_api/aclnn_chunk_kda_bwd_v2.cpp
+    chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_gate.h
+    chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_vector.h
+    chunk_kda_bwd_finalize/op_kernel/chunk_kda_bwd_finalize.cpp
+  The upstream copyright and component notices appear
+  in LICENSES/FLA-NPU-LICENSE.txt and LICENSES/FLA-NPU-NOTICE.txt.
+  https://github.com/flashserve/flash-linear-attention-npu
+  LICENSES/BSD-3-Clause.txt
+
+* The optional local C++20 build of Triton-Ascend follows
+  https://gitcode.com/Ascend/torchtitan-ascend/blob/400b991bd2dee0861eb0cb7bc9185fea4e84a42e/fixes/triton-ascend/TA-3-cxx20-launcher.patch
+  The Triton-Ascend package is fetched separately. Its original notices
+  and licenses apply. https://github.com/triton-lang/triton-ascend
+
+The source release includes build recipes and patches. The optional local
+native build consumes separate FLA-NPU, PyTorch and CANN sources. The
+FLA-NPU notice above describes its own source tree. PyTorch Stable ABI
+headers are used from that tree (LICENSES/PyTorch-Stable-ABI.txt). CANN
+components, including adapted ops-transformer files, have separate terms
+in LICENSES/CANN-Open-Software-License-Agreement-Version-2.0.txt.
+Review applicable licenses before building or redistributing native output.
+The plugin's BSD license does not replace those terms.

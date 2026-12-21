@@ -1,0 +1,57 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "attn-gym-ascend"
+version = "0.0.1a1"
+description = "Ascend 950 device backends for Attention Gym"
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE", "NOTICE", "LICENSES/*.txt"]
+requires-python = ">=3.10"
+keywords = ["attention", "ascend", "pytorch", "npu"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "attn-gym>=0.0.22.dev66",
+    "torch",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<9.2", "numpy", "packaging"]
+
+[project.entry-points."attn_gym.backends"]
+npu = "attn_gym_ascend.backend:register"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["attn_gym_ascend"]
+include = ["attn_gym_ascend/**/*.py"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/attn_gym_ascend/**/*.py",
+    "/docs/*.md",
+    "/examples/*.py",
+    "/native/*.py",
+    "/native/*.sh",
+    "/native/*.txt",
+    "/native/*.patch",
+    "/native/*.json",
+    "/native/*.toml",
+    "/patches/**/*.patch",
+    "/tests/*.py",
+    "/tools/*.py",
+    "/*.md",
+    "/LICENSE",
+    "/NOTICE",
+    "/LICENSES/*.txt",
+    "/pyproject.toml",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 99

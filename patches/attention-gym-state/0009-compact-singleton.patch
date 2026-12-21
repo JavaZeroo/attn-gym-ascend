@@ -1,0 +1,38 @@
+diff --git a/attn_gym/linear/short_conv/validation.py b/attn_gym/linear/short_conv/validation.py
+--- a/attn_gym/linear/short_conv/validation.py
++++ b/attn_gym/linear/short_conv/validation.py
+@@ -68,7 +68,7 @@
+         raise ValueError("state must match x dtype and be on x.device")
+     # Compact [W - 1, C] rows, including padded pools, need no sorting of symbolic strides.
+     compact = state.ndim == 3 and state.stride()[1:] == (state.shape[2], 1)
+-    disjoint = compact and state.stride(0) >= state.shape[1] * state.shape[2]
++    disjoint = compact and (state.shape[0] <= 1 or state.stride(0) >= state.shape[1] * state.shape[2])
+     if not disjoint and layout_overlaps(state.shape, state.stride()):
+         raise ValueError("state slots must not overlap")
+ 
+diff --git a/test/test_device_backend_registry.py b/test/test_device_backend_registry.py
+--- a/test/test_device_backend_registry.py
++++ b/test/test_device_backend_registry.py
+@@ -474,3 +474,22 @@
+         paged_causal_conv1d(x, torch.ones(16, 4), torch.ones(2, 3, 16), slots, impl="reference", kernel_options=options)
+     with pytest.raises(ValueError, match="vendor_option"):
+         paged_chunk_gdn(x, x, x, x, x, x, slots, kernel_options=options)
++
++
++def test_singleton_pool_stride_does_not_require_symbolic_sort():
++    from attn_gym.linear import causal_conv1d_decode
++
++    def handler(x, w, state, **kwargs):
++        state[:, -1].copy_(x)
++        return x + 1
++
++    backends.register_device_backend("causal_conv1d_decode", "cpu", handler)
++    decode = torch.compile(causal_conv1d_decode, dynamic=True, fullgraph=True, backend="aot_eager")
++    for width in (16, 32):
++        x, w = torch.ones(1, width), torch.ones(width, 4)
++        storage = torch.zeros(3, width)
++        pool = storage.as_strided((1, 3, width), (0, width, 1))
++        torch.testing.assert_close(decode(x, w, pool), x + 1)
++        torch.testing.assert_close(storage[-1], x[0])
++        with pytest.raises(ValueError, match="overlap"):
++            causal_conv1d_decode(x.expand(2, -1).contiguous(), w, pool.expand(2, -1, -1))

@@ -1,0 +1,227 @@
+diff --git a/attn_gym/backends.py b/attn_gym/backends.py
+--- a/attn_gym/backends.py
++++ b/attn_gym/backends.py
+@@ -38,6 +38,9 @@
+         "paged_causal_conv1d",
+         "paged_chunk_gdn",
+         "paged_chunk_kda",
++        "paged_lightning_indexer",
++        "paged_mla_decode",
++        "paged_sparse_decode",
+         "recurrent_gdn_decode",
+         "recurrent_kda_decode",
+     }
+diff --git a/attn_gym/mla/api.py b/attn_gym/mla/api.py
+--- a/attn_gym/mla/api.py
++++ b/attn_gym/mla/api.py
+@@ -8,6 +8,7 @@
+ 
+ from attn_gym._backends.autotune import should_autotune
+ from attn_gym._cu_seqlens import validate_paged_metadata
++from attn_gym.backends import get_device_backend
+ from attn_gym.types import (
+     BATCH_INVARIANT_OPTION_SPEC,
+     AuxRequest,
+@@ -251,6 +252,21 @@
+                 seqused_k,
+                 scale=scale,
+             )
++        elif (handler := get_device_backend("paged_mla_decode", q_latent.device.type)) is not None:
++            return handler(
++                q_latent,
++                q_rope,
++                latent_cache,
++                rope_cache,
++                block_table,
++                cu_seqlens_q,
++                seqused_k,
++                max_seqlen_q=max_seqlen_q,
++                max_seqlen_k=max_seqlen_k,
++                scale=scale,
++                kernel_options=kernel_options,
++                return_aux=return_aux,
++            )
+         else:
+             if not q_latent.is_cuda:
+                 raise ValueError("The fused paged_mla_decode requires CUDA tensors.")
+diff --git a/attn_gym/sparse/indexer/paged.py b/attn_gym/sparse/indexer/paged.py
+--- a/attn_gym/sparse/indexer/paged.py
++++ b/attn_gym/sparse/indexer/paged.py
+@@ -6,6 +6,7 @@
+ from torch import Tensor
+ 
+ from attn_gym._cu_seqlens import validate_paged_metadata
++from attn_gym.backends import get_device_backend
+ from attn_gym.types import Impl, KernelOptionSpec, resolve_impl, validate_kernel_options
+ 
+ from .ops import _paged_indexer_op
+@@ -178,6 +179,21 @@
+             query_positions,
+             scales,
+         )
++    if (handler := get_device_backend("paged_lightning_indexer", query.device.type)) is not None:
++        with torch.no_grad():
++            return handler(
++                query,
++                key_cache,
++                weights,
++                block_table,
++                cu_seqlens_q,
++                seqused_k,
++                topk=topk,
++                compress_ratio=compress_ratio,
++                query_positions=query_positions,
++                scales=scales,
++                kernel_options=kernel_options,
++            )
+     if not query.is_cuda:
+         raise ValueError("the fused paged_lightning_indexer requires CUDA tensors.")
+     return _paged_indexer_op(
+diff --git a/attn_gym/sparse/paged_decode/api.py b/attn_gym/sparse/paged_decode/api.py
+--- a/attn_gym/sparse/paged_decode/api.py
++++ b/attn_gym/sparse/paged_decode/api.py
+@@ -7,6 +7,7 @@
+ from torch import Tensor
+ 
+ from attn_gym._cu_seqlens import validate_paged_metadata
++from attn_gym.backends import get_device_backend
+ from attn_gym.types import (
+     AuxRequest,
+     Impl,
+@@ -324,6 +325,22 @@
+                 window_size=window_size,
+                 scale=scale,
+             )
++        elif (handler := get_device_backend("paged_sparse_decode", query.device.type)) is not None:
++            return handler(
++                query,
++                kv,
++                indices,
++                cu_seqlens_q,
++                seqused_k,
++                topk_length=topk_length,
++                window_kv=window_kv,
++                attention_sink=attention_sink,
++                index_block_size=index_block_size,
++                window_size=window_size,
++                scale=scale,
++                kernel_options=kernel_options,
++                return_aux=return_aux,
++            )
+         else:
+             if not query.is_cuda:
+                 raise ValueError("The fused paged_sparse_decode requires CUDA tensors.")
+diff --git a/docs/developers/external-backends.md b/docs/developers/external-backends.md
+--- a/docs/developers/external-backends.md
++++ b/docs/developers/external-backends.md
+@@ -185,3 +185,18 @@
+ before writing. Respect empty sequences, null slots, padding after the last
+ packed boundary, and the distinction between fresh and resumed slots. A handler
+ must implement checkpoint and replay requests in full or reject them.
++
++## Reading paged KV caches
++
++The fused paths for `paged_lightning_indexer`, `paged_sparse_decode` and
++`paged_mla_decode` look up a device backend after common validation. The
++handler receives the public positional operands unchanged, including strided
++cache views and `PagedKV` objects. All other arguments except `impl` are
++passed by keyword. The sparse decoder receives the resolved logit scale.
++Return the public result, including the requested auxiliary structure.
++
++These handlers run without gradient recording and must leave inputs unchanged.
++Keep the indexer's sequence-local completed blocks separate from physical page
++ids. Preserve the bottom-right alignment of queries to keys and the distinction
++between shared and separate window sources. Reject unsupported modes explicitly.
++Reference calls bypass the registry.
+diff --git a/test/test_device_backend_registry.py b/test/test_device_backend_registry.py
+--- a/test/test_device_backend_registry.py
++++ b/test/test_device_backend_registry.py
+@@ -493,3 +493,54 @@
+         torch.testing.assert_close(storage[-1], x[0])
+         with pytest.raises(ValueError, match="overlap"):
+             causal_conv1d_decode(x.expand(2, -1).contiguous(), w, pool.expand(2, -1, -1))
++
++
++def test_paged_indexer_validates_first_and_preserves_cache_layout():
++    from attn_gym.sparse import paged_lightning_indexer
++    from attn_gym.testing.indexer import make_paged_indexer_test_inputs
++
++    inputs = make_paged_indexer_test_inputs(device="cpu", permuted=True, tail=2)
++    positions = torch.arange(len(inputs[0]), dtype=torch.int32)
++    calls = []
++
++    def handler(*args, **kwargs):
++        assert not torch.is_grad_enabled()
++        assert all(x is y for x, y in zip(args, inputs, strict=True))
++        calls.append(kwargs)
++        return args[0].new_full((len(args[0]), kwargs["topk"]), -1, dtype=torch.int32)
++
++    assert "paged_lightning_indexer" in backends.SUPPORTED_OPS
++    backends.register_device_backend("paged_lightning_indexer", "cpu", handler)
++    with pytest.raises(ValueError, match="topk"):
++        paged_lightning_indexer(*inputs, topk=-1)
++    paged_lightning_indexer(*inputs, topk=1, impl="reference")
++    assert not calls
++    ids = paged_lightning_indexer(*inputs, topk=3, query_positions=positions)
++    assert ids.shape == (len(positions), 3)
++    assert calls[0]["query_positions"] is positions
++    assert calls[0]["compress_ratio"] == 4 and calls[0]["kernel_options"] is None
++
++
++def test_paged_sparse_decode_preserves_sources_and_resolves_scale():
++    from attn_gym.sparse import AuxRequest, paged_sparse_decode
++    from attn_gym.testing.paged_decode import make_paged_sparse_decode_inputs
++
++    inputs = make_paged_sparse_decode_inputs(
++        [17, 5], [1, 2], heads=4, head_dim=16, topk=2, window_size=3, compress_ratio=2, device="cpu"
++    )
++    request = AuxRequest(lse=True)
++
++    def handler(query, kv, indices, offsets, lengths, **kwargs):
++        assert not torch.is_grad_enabled()
++        assert kv is inputs["kv"] and kwargs["window_kv"] is inputs["window_kv"]
++        assert kwargs["scale"] == 0.25 and kwargs["return_aux"] is request
++        assert kwargs["topk_length"] is inputs["topk_length"]
++        raise RuntimeError("unsupported paged sparse layout")
++
++    assert "paged_sparse_decode" in backends.SUPPORTED_OPS
++    backends.register_device_backend("paged_sparse_decode", "cpu", handler)
++    with pytest.raises(ValueError, match="scale"):
++        paged_sparse_decode(**inputs, scale=0.0)
++    paged_sparse_decode(**inputs, impl="reference")
++    with pytest.raises(RuntimeError, match="unsupported paged sparse layout"):
++        paged_sparse_decode(**inputs, return_aux=request)
+diff --git a/test/test_paged_mla_decode.py b/test/test_paged_mla_decode.py
+--- a/test/test_paged_mla_decode.py
++++ b/test/test_paged_mla_decode.py
+@@ -503,3 +503,30 @@
+             check(out, lse)
+         except Exception as error:
+             raise AssertionError(f"autotune candidate {config} failed") from error
++
++
++def test_paged_mla_dispatches_with_original_views_and_bounds(monkeypatch):
++    from attn_gym import backends
++
++    monkeypatch.setattr(backends, "_HANDLERS", {})
++    inputs = _make_inputs(
++        [1, 3], [17, 8], num_heads=4, latent_dim=16, rope_dim=8, block_size=4, dtype=torch.float32, device="cpu"
++    )
++    options = {"autotune": True}
++    calls = []
++
++    def handler(*args, **kwargs):
++        assert not torch.is_grad_enabled()
++        assert all(x is y for x, y in zip(args, inputs.values(), strict=True))
++        calls.append(kwargs)
++        return args[0].clone()
++
++    assert "paged_mla_decode" in backends.SUPPORTED_OPS
++    backends.register_device_backend("paged_mla_decode", "cpu", handler)
++    with pytest.raises(ValueError, match="max_seqlen_q"):
++        paged_mla_decode(**inputs, max_seqlen_q=0, scale=0.25)
++    paged_mla_decode(**inputs, max_seqlen_q=3, scale=0.25, impl="reference")
++    assert not calls
++    actual = paged_mla_decode(**inputs, max_seqlen_q=3, max_seqlen_k=17, scale=0.25, kernel_options=options)
++    assert calls[0]["kernel_options"] is options and calls[0]["max_seqlen_k"] == 17
++    torch.testing.assert_close(actual, inputs["q_latent"])

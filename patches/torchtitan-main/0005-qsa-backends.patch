@@ -1,0 +1,106 @@
+diff --git a/tests/unit_tests/cpu/models/qwen3_8_flash_next/test_qwen3_8_flash_next.py b/tests/unit_tests/cpu/models/qwen3_8_flash_next/test_qwen3_8_flash_next.py
+index 6cd584b4c43b770e3171a1ec006e9cf45110b400..de53edf3ece454bd4be053c76cb780fb4f09e973 100644
+--- a/tests/unit_tests/cpu/models/qwen3_8_flash_next/test_qwen3_8_flash_next.py
++++ b/tests/unit_tests/cpu/models/qwen3_8_flash_next/test_qwen3_8_flash_next.py
+@@ -283,6 +283,35 @@ def test_ple_dilated_convolution_and_gradients_respect_documents(config):
+     assert grad_x[11:].any()
+ 
+ 
++@pytest.mark.parametrize("impl", [None, "reference", "fused"])
++def test_qsa_backend_selection(config, impl):
++    attention = config.layers[3].attention
++    indexer = replace(attention.indexer, indexer_impl=impl).build()
++    core = replace(attention.inner_attention, gather_attn_impl=impl).build().eval()
++    positions = torch.arange(8)
++    metadata = QSAIndexMetadata.from_inputs(
++        positions, padding_mask_T=None, compress_ratio=4
++    )
++    q, k, v = [torch.randn(8, h, 64) for h in (4, 2, 2)]
++    with mock.patch.object(
++        qsa, "lightning_indexer", return_value=torch.zeros(1, 8, 1, dtype=torch.int32)
++    ) as select:
++        indexer._select_blocks(q, k[:2, 0], metadata, num_selected=1)
++        assert select.call_args.kwargs["impl"] == (impl or "reference")
++    with mock.patch.object(
++        qsa, "gather_attn", return_value=q.transpose(0, 1).unsqueeze(0)
++    ) as gather:
++        core(
++            q,
++            k,
++            v,
++            selected_indices_TJ=torch.zeros(8, 1, dtype=torch.long),
++            scores_TB=torch.zeros(8, 1),
++            scale=1 / 8,
++        )
++        assert gather.call_args.kwargs["impl"] == (impl or "reference")
++
++
+ @pytest.mark.parametrize("windowed", [False, True])
+ def test_qsa_selection_matches_document_local_block_oracle(config, windowed):
+     torch.manual_seed(42)
+diff --git a/torchtitan/models/qwen3_8_flash_next/attention.py b/torchtitan/models/qwen3_8_flash_next/attention.py
+index 10806cbd2119f1caa640d68bd1af25c52ee1fa82..17702c95fa01ce7ca9519b85752af32e7c858cfc 100644
+--- a/torchtitan/models/qwen3_8_flash_next/attention.py
++++ b/torchtitan/models/qwen3_8_flash_next/attention.py
+@@ -8,7 +8,7 @@
+ 
+ from collections.abc import Callable
+ from dataclasses import dataclass, field
+-from typing import cast, NamedTuple
++from typing import cast, Literal, NamedTuple
+ 
+ import spmd_types as spmd
+ 
+@@ -289,6 +289,8 @@ class QSAIndexer(Module):
+         # Dense fp32 Q x H x W scores per chunk, W <= (chunk_size + context) / R:
+         # 20 MiB at 125B shapes (Q=1024, H=4, W=1280) for any packed-row length.
+         chunk_size: int = 1024
++        # None keeps the device default. Explicit fused uses the Gym device backend.
++        indexer_impl: Literal["fused", "reference"] | None = None
+ 
+         def __post_init__(self):
+             if (
+@@ -314,6 +316,7 @@ class QSAIndexer(Module):
+         self.head_dim = config.head_dim
+         self.rotary_dim = config.rotary_dim
+         self.compress_ratio = config.compress_ratio
++        self.indexer_impl = config.indexer_impl
+         self.block_topk = config.token_budget // config.compress_ratio
+         self.chunk_size = config.chunk_size
+         # The data pipeline caps documents at the model's max_context_length
+@@ -473,7 +476,7 @@ class QSAIndexer(Module):
+             compress_ratio=self.compress_ratio,
+             cu_seqlens=metadata.cu_seqlens_N,
+             cu_seqlens_k=metadata.cu_seqlens_k_N,
+-            impl="fused" if fused else "reference",
++            impl=self.indexer_impl or ("fused" if fused else "reference"),
+         ).squeeze(0)
+         num_blocks = key_GK.shape[0]
+         local_TB = compact_local_TB[metadata.compact_T]
+@@ -524,6 +527,8 @@ class QSAInnerAttention(InnerAttention):
+         indexer_loss: QSAIndexerLoss.Config | None = None
+         # 512 queries bound the gathered bf16 keys to ~1 GiB at J=2051.
+         chunk_size: int = 512
++        # Gather and selection can have different device and shape support.
++        gather_attn_impl: Literal["fused", "reference"] | None = None
+ 
+         @property
+         def is_full_attention(self) -> bool:
+@@ -546,6 +551,7 @@ class QSAInnerAttention(InnerAttention):
+         super().__init__()
+         self.compress_ratio = config.compress_ratio
+         self.chunk_size = config.chunk_size
++        self.gather_attn_impl = config.gather_attn_impl
+         self.indexer_loss = (
+             config.indexer_loss.build() if config.indexer_loss is not None else None
+         )
+@@ -648,7 +654,8 @@ class QSAInnerAttention(InnerAttention):
+                 selected_indices_TJ.unsqueeze(0),
+                 sliding_window_size=0,
+                 scale=scale,
+-                impl="fused" if query_THK.device.type == "cuda" else "reference",
++                impl=self.gather_attn_impl
++                or ("fused" if query_THK.device.type == "cuda" else "reference"),
+                 sparse_v=value_THV.transpose(0, 1).unsqueeze(0),
+             )
+             output_THV = output_1HTV.squeeze(0).transpose(0, 1)

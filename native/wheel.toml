@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "attn-gym-ascend-native"
+version = "0.0.1a1+ascend950"
+description = "Local Ascend 950 KDA launcher and FLA-NPU KDA/GDN operator overlays"
+license-files = ["LICENSE", "NOTICE", "LICENSES/*.txt"]
+requires-python = ">=3.10"
+classifiers = ["Private :: Do Not Upload"]
+dependencies = [
+    "attn-gym-ascend==0.0.1a1",
+    "flash-linear-attention-npu-a5==26.11.0.dev20261207+db3d36b",
+    "ninja==1.13.0",
+]
+
+[tool.hatch.build.targets.wheel]
+only-include = ["attn_gym_ascend_native"]
+ignore-vcs = true
+
+[tool.hatch.build.targets.wheel.hooks.custom]

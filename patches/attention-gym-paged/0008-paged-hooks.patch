@@ -1,0 +1,248 @@
+diff --git a/attn_gym/backends.py b/attn_gym/backends.py
+--- a/attn_gym/backends.py
++++ b/attn_gym/backends.py
+@@ -35,6 +35,9 @@
+         "gather_attn",
+         "l2norm",
+         "lightning_indexer",
++        "paged_causal_conv1d",
++        "paged_chunk_gdn",
++        "paged_chunk_kda",
+         "recurrent_gdn_decode",
+         "recurrent_kda_decode",
+     }
+diff --git a/attn_gym/linear/gdn/api.py b/attn_gym/linear/gdn/api.py
+--- a/attn_gym/linear/gdn/api.py
++++ b/attn_gym/linear/gdn/api.py
+@@ -7,7 +7,7 @@
+ import torch
+ 
+ from attn_gym._backends.autotune import should_autotune
+-from attn_gym.backends import dispatch_fused
++from attn_gym.backends import dispatch_fused, get_device_backend
+ from attn_gym.linear._delta_rule.paged_call import validate_paged_chunk_call
+ from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_mode
+ from attn_gym.linear._delta_rule.reference import reference_delta_rule
+@@ -254,9 +254,12 @@
+     Returns:
+         The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.
+     """
+-    options = resolve_chunk_kernel_options(kernel_options, SPLIT_OPTION_SPEC, op_name="paged_chunk_gdn")
+-    if options["split_backward"] or options["split_forward"]:
+-        raise ValueError("split schedules are not supported by paged_chunk_gdn")
++    handler = get_device_backend("paged_chunk_gdn", q.device.type)
++    options = None
++    if handler is None:
++        options = resolve_chunk_kernel_options(kernel_options, SPLIT_OPTION_SPEC, op_name="paged_chunk_gdn")
++        if options["split_backward"] or options["split_forward"]:
++            raise ValueError("split schedules are not supported by paged_chunk_gdn")
+     validate_gdn_inputs(q, k, v, gate, beta, None, cu_seqlens)
+     replay_state = validate_paged_chunk_call(
+         q,
+@@ -273,6 +276,24 @@
+         out=out,
+         scalar_gate=True,
+     )
++    if handler is not None:
++        return handler(
++            q,
++            k,
++            v,
++            gate,
++            beta,
++            state_cache,
++            state_indices,
++            cu_seqlens=cu_seqlens,
++            has_initial_state=has_initial_state,
++            scale=resolve_scale(scale, q.shape[-1]),
++            kernel_options=kernel_options,
++            state_checkpoints=state_checkpoints,
++            replay_state=replay_state,
++            out=out,
++        )
++    assert options is not None
+     backend = resolve_chunk_backend(options["backend"], q)
+     scale = resolve_scale(scale, q.shape[-1])
+     gate, beta, _ = cast_to_kernel_dtypes(gate, beta, None)
+diff --git a/attn_gym/linear/kda/api.py b/attn_gym/linear/kda/api.py
+--- a/attn_gym/linear/kda/api.py
++++ b/attn_gym/linear/kda/api.py
+@@ -22,7 +22,7 @@
+ import torch
+ 
+ from attn_gym._backends.autotune import should_autotune
+-from attn_gym.backends import dispatch_fused
++from attn_gym.backends import dispatch_fused, get_device_backend
+ from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
+ from attn_gym.linear._delta_rule.paged_call import validate_paged_chunk_call
+ from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_mode
+@@ -371,6 +371,24 @@
+         replay_state=replay_state,
+         out=out,
+     )
++    handler = get_device_backend("paged_chunk_kda", q.device.type)
++    if handler is not None:
++        return handler(
++            q,
++            k,
++            v,
++            gate,
++            beta,
++            state_cache,
++            state_indices,
++            cu_seqlens=cu_seqlens,
++            has_initial_state=has_initial_state,
++            scale=resolve_scale(None, q.shape[-1]),
++            kernel_options=kernel_options,
++            state_checkpoints=state_checkpoints,
++            replay_state=replay_state,
++            out=out,
++        )
+     options = resolve_kernel_options(kernel_options, op_name="paged_chunk_kda")
+     # Replay runs Q/K/V in BF16, so FP16 replay calls resolve the option as their BF16 cast.
+     compute_dtype = kernel_dtype(q, k, v) if replay_state is None else torch.bfloat16
+diff --git a/attn_gym/linear/short_conv/api.py b/attn_gym/linear/short_conv/api.py
+--- a/attn_gym/linear/short_conv/api.py
++++ b/attn_gym/linear/short_conv/api.py
+@@ -258,6 +258,21 @@
+     This operation is inference-only. Use :func:`causal_conv1d` for autograd.
+     """
+     selected_impl = resolve_impl(impl)
++    if selected_impl is Impl.FUSED:
++        handler = get_device_backend("paged_causal_conv1d", x.device.type)
++        if handler is not None:
++            require_inference_only((x, weight, state_cache), _inference_only_message("paged_causal_conv1d"))
++            validate_paged_inputs(x, weight, state_cache, state_indices, has_initial_state, cu_seqlens)
++            return handler(
++                x,
++                weight,
++                state_cache,
++                state_indices,
++                cu_seqlens=cu_seqlens,
++                has_initial_state=has_initial_state,
++                activation=activation,
++                kernel_options=kernel_options,
++            )
+     options = resolve_kernel_options(kernel_options, PAGED_KERNEL_OPTION_SPEC, op_name="paged_causal_conv1d")
+     require_inference_only((x, weight, state_cache), _inference_only_message("paged_causal_conv1d"))
+     # The custom ops check the tensor contract.
+diff --git a/attn_gym/linear/_delta_rule/paged_call.py b/attn_gym/linear/_delta_rule/paged_call.py
+--- a/attn_gym/linear/_delta_rule/paged_call.py
++++ b/attn_gym/linear/_delta_rule/paged_call.py
+@@ -27,7 +27,7 @@
+ from attn_gym.linear.types import ReplayState, StateCheckpoints
+ 
+ torch.library.define("attn_gym::validate_paged_output", "(Tensor out, Tensor?[] operands) -> ()")
+-torch.library.impl("attn_gym::validate_paged_output", ("CPU", "CUDA"), validate_paged_output_storage)
++torch.library.impl("attn_gym::validate_paged_output", "default", validate_paged_output_storage)
+ 
+ 
+ @torch.library.register_fake("attn_gym::validate_paged_output")
+diff --git a/docs/developers/external-backends.md b/docs/developers/external-backends.md
+--- a/docs/developers/external-backends.md
++++ b/docs/developers/external-backends.md
+@@ -169,3 +169,19 @@
+ state mask starts each active sequence from zero even if its old slot contains NaNs.
+ Convolution implementations must check for storage aliasing inside the opaque operation
+ before mutating state. Only structural checks run in the graph-visible wrapper.
++
++### Multi-token paged calls
++
++`paged_chunk_gdn` and `paged_chunk_kda` pass Q, K, V, activated gate, beta, state
++pool and slot ids as positional arguments. Keyword arguments are `cu_seqlens`,
++`has_initial_state`, resolved `scale`, raw `kernel_options`, `state_checkpoints`,
++`replay_state` and optional `out`. The shared path checks layout and aliasing for
++caller-owned outputs on every device. Return that exact object when supplied.
++`paged_causal_conv1d` passes x, weight, history and slot ids, plus `cu_seqlens`,
++`has_initial_state`, `activation` and `kernel_options` by keyword. Its reference
++path never dispatches to a plugin.
++
++These are inference operations. Reject unsupported options and state aliases
++before writing. Respect empty sequences, null slots, padding after the last
++packed boundary, and the distinction between fresh and resumed slots. A handler
++must implement checkpoint and replay requests in full or reject them.
+diff --git a/test/test_device_backend_registry.py b/test/test_device_backend_registry.py
+--- a/test/test_device_backend_registry.py
++++ b/test/test_device_backend_registry.py
+@@ -396,3 +396,81 @@
+     assert len(seen) == 1
+     assert seen[0]["state_indices"] is slots
+     assert seen[0]["activation"] == "silu" and seen[0]["kernel_options"] is None
++
++
++@pytest.mark.parametrize("family", ["gdn", "kda"])
++def test_paged_chunk_preserves_state_and_output_identity(family):
++    from attn_gym.linear import paged_chunk_gdn, paged_chunk_kda
++
++    name = f"paged_chunk_{family}"
++    assert name in backends.SUPPORTED_OPS
++    op = paged_chunk_gdn if family == "gdn" else paged_chunk_kda
++    inputs = _inputs(f"chunk_{family}")
++    state = torch.randn(4, HEADS, DIM, DIM)
++    slots = torch.tensor([2, 1], dtype=torch.int32)
++    initial = torch.tensor([False, True])
++    cu = torch.tensor([0, 3, TOKENS], dtype=torch.int32)
++    out = torch.empty_like(inputs[2])
++    calls = []
++
++    def handler(*args, **kwargs):
++        calls.append((args, kwargs))
++        return kwargs["out"]
++
++    backends.register_device_backend(name, "cpu", handler)
++    options = {"vendor_opt": 3}
++    kwargs = {"cu_seqlens": cu, "has_initial_state": initial, "kernel_options": options}
++    if family == "gdn":
++        kwargs["scale"] = 0.75
++    with pytest.raises(ValueError, match="out"):
++        op(*inputs, state, slots, out=inputs[2], **kwargs)
++    with pytest.raises(ValueError, match="out"):
++        op(*inputs, state, slots, out=out[:, :-1], **kwargs)
++    assert not calls
++    assert op(*inputs, state, slots, out=out, **kwargs) is out
++    ((args, actual),) = calls
++    assert all(x is y for x, y in zip(args, (*inputs, state, slots), strict=True))
++    assert actual["cu_seqlens"] is cu and actual["has_initial_state"] is initial
++    assert actual["scale"] == kwargs.get("scale", DIM**-0.5)
++    assert actual["kernel_options"] is options and actual["out"] is out
++    assert actual["state_checkpoints"] is None and actual["replay_state"] is None
++
++
++def test_paged_conv_checks_inputs_and_only_dispatches_fused():
++    from attn_gym.linear import paged_causal_conv1d
++
++    name = "paged_causal_conv1d"
++    assert name in backends.SUPPORTED_OPS
++    x, w = torch.randn(1, 4, 32), torch.randn(32, 4)
++    state, slots = torch.zeros(4, 3, 32), torch.tensor([1, 3], dtype=torch.int32)
++    cu, initial = torch.tensor([0, 1, 4], dtype=torch.int32), torch.tensor([True, False])
++    options = {"vendor_opt": 3}
++    calls = []
++
++    def handler(*args, **kwargs):
++        calls.append((args, kwargs))
++        return x
++
++    backends.register_device_backend(name, "cpu", handler)
++    kwargs = {"cu_seqlens": cu, "has_initial_state": initial, "activation": "silu"}
++    with pytest.raises(ValueError, match="state"):
++        paged_causal_conv1d(x, w, state[:, :2], slots, **kwargs)
++    paged_causal_conv1d(x, w, state, slots, impl="reference", **kwargs)
++    assert not calls
++    assert paged_causal_conv1d(x, w, state, slots, kernel_options=options, **kwargs) is x
++    ((args, actual),) = calls
++    assert all(a is b for a, b in zip(args, (x, w, state, slots), strict=True))
++    assert actual["cu_seqlens"] is cu and actual["has_initial_state"] is initial
++    assert actual["kernel_options"] is options and actual["activation"] == "silu"
++
++
++def test_paged_builtin_preserves_option_errors_before_tensor_errors():
++    from attn_gym.linear import paged_causal_conv1d, paged_chunk_gdn
++
++    options = {"vendor_option": True}
++    x = torch.ones(1, 2, 16, requires_grad=True)
++    slots = torch.ones(1, dtype=torch.int32)
++    with pytest.raises(ValueError, match="vendor_option"):
++        paged_causal_conv1d(x, torch.ones(16, 4), torch.ones(2, 3, 16), slots, impl="reference", kernel_options=options)
++    with pytest.raises(ValueError, match="vendor_option"):
++        paged_chunk_gdn(x, x, x, x, x, x, slots, kernel_options=options)

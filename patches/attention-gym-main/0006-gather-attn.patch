@@ -1,0 +1,125 @@
+diff --git a/attn_gym/backends.py b/attn_gym/backends.py
+index 66436f15..d3ec0d69 100644
+--- a/attn_gym/backends.py
++++ b/attn_gym/backends.py
+@@ -25,7 +25,9 @@ __all__ = [
+ ENTRY_POINT_GROUP = "attn_gym.backends"
+ # Operations whose public implementation consults this registry. Registration
+ # stays open to new names so plugins can span multiple Attention Gym releases.
+-SUPPORTED_OPS = frozenset({"causal_conv1d", "chunk_gdn", "chunk_kda", "gate_transform", "l2norm", "lightning_indexer"})
++SUPPORTED_OPS = frozenset(
++    {"causal_conv1d", "chunk_gdn", "chunk_kda", "gate_transform", "gather_attn", "l2norm", "lightning_indexer"}
++)
+ _HANDLERS: dict[tuple[str, str], Callable[..., Any]] = {}
+ 
+ P = ParamSpec("P")
+diff --git a/attn_gym/sparse/gather_attn/api.py b/attn_gym/sparse/gather_attn/api.py
+index 0cf93afc..88303957 100644
+--- a/attn_gym/sparse/gather_attn/api.py
++++ b/attn_gym/sparse/gather_attn/api.py
+@@ -7,6 +7,7 @@ import torch
+ from torch import Tensor
+ 
+ from attn_gym._cu_seqlens import validate_cu_seqlens_pair
++from attn_gym.backends import get_device_backend
+ from attn_gym.types import (
+     TUNING_OPTION_SPEC,
+     AuxRequest,
+@@ -423,7 +424,6 @@ def gather_attn(
+         contributions to all inputs are zero. Inactive packed tails remain undefined.
+     """
+     selected_impl = resolve_impl(impl)
+-    options = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="gather_attn")
+ 
+     query_latent, query_rope = _split_input(query, "query")
+     paired = query_rope is not None
+@@ -473,6 +473,27 @@ def gather_attn(
+         raise ValueError("scale must be greater than 0.")
+     scale = query_latent.shape[-1] ** -0.5 if scale is None else scale
+ 
++    if selected_impl is Impl.FUSED:
++        handler = get_device_backend("gather_attn", query_latent.device.type)
++        if handler is not None:
++            return handler(
++                query,
++                local_kv,
++                sparse_kv,
++                kv_indices,
++                attention_sink=attention_sink,
++                sliding_window_size=sliding_window_size,
++                cu_seqlens=cu_seqlens,
++                cu_seqlens_k=cu_seqlens_k,
++                kernel_options=kernel_options,
++                scale=scale,
++                return_aux=return_aux,
++                local_v=local_v,
++                sparse_v=sparse_v,
++            )
++
++    options = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="gather_attn")
++
+     if selected_impl is Impl.REFERENCE:
+         from .impl import reference
+ 
+diff --git a/docs/developers/external-backends.md b/docs/developers/external-backends.md
+index 892e5683..fe541d3c 100644
+--- a/docs/developers/external-backends.md
++++ b/docs/developers/external-backends.md
+@@ -80,6 +80,7 @@ Handlers are invoked with a fixed call shape after shared semantic validation:
+ - **`l2norm`** calls `handler(x, eps, *, cu_seqlens, kernel_options)`. It has no `impl` switch and always consults the registry.
+ - **`causal_conv1d`** calls `handler(x, weight, *, activation, cu_seqlens, initial_state, return_final_state, kernel_options)`. Return the output tensor alone unless the caller requests a final state.
+ - **`lightning_indexer`** calls `handler(q, k, weights, topk, *, causal, compress_ratio, cu_seqlens, cu_seqlens_k, scales, kernel_options)`. Return contiguous int32 indices of shape `[B, T, topk]`. Packed indices are local to each document, with unused slots set to `-1`.
++- **`gather_attn`** calls `handler(query, local_kv, sparse_kv, kv_indices, *, attention_sink, sliding_window_size, cu_seqlens, cu_seqlens_k, kernel_options, scale, return_aux, local_v, sparse_v)`. Inputs retain their bare or paired form. The scale is resolved. Return the output alone unless the caller asks for `GatherAttnAux`.
+ 
+ `scale` is resolved to a float, `gate` / `beta` / `initial_state` arrive uncast, and
+ `kernel_options` is the original mapping or `None` (not a CUDA-normalized options object).
+diff --git a/test/test_device_backend_registry.py b/test/test_device_backend_registry.py
+index 0a1c540f..14260bd2 100644
+--- a/test/test_device_backend_registry.py
++++ b/test/test_device_backend_registry.py
+@@ -289,3 +289,45 @@ def test_lightning_indexer_keeps_document_offsets_and_raw_options():
+     backends.unregister_device_backend("lightning_indexer", "cpu")
+     with pytest.raises(ValueError, match="CUDA"):
+         lightning_indexer(q, k, weights, 2, **kwargs)
++
++
++def test_gather_attn_routes_after_semantic_checks_and_resolves_scale():
++    from attn_gym.sparse import AuxRequest, GatherAttnAux, gather_attn
++
++    q = torch.randn(1, 2, 5, 16)
++    kv = torch.randn(1, 1, 5, 16)
++    empty = torch.empty(1, 1, 0, 16)
++    indices = torch.empty(1, 5, 0, dtype=torch.int32)
++    sink = torch.randn(2)
++    cu = torch.tensor([0, 2, 2, 5], dtype=torch.int32)
++    cu_k = torch.zeros_like(cu)
++    request = AuxRequest(lse=True)
++    inputs = (q, kv, empty, indices)
++    kwargs = {
++        "attention_sink": sink,
++        "cu_seqlens": cu,
++        "cu_seqlens_k": cu_k,
++        "sliding_window_size": 3,
++        "return_aux": request,
++    }
++    options = {"vendor_option": 4}
++    expected, aux = gather_attn(*inputs, impl="reference", **kwargs)
++
++    def handler(query, local_kv, sparse_kv, kv_indices, **opts):
++        assert query is q and local_kv is kv and sparse_kv is empty and kv_indices is indices
++        assert opts["scale"] == 0.25 and opts["kernel_options"] is options
++        assert opts["return_aux"] is request and opts["attention_sink"] is sink
++        assert opts["cu_seqlens"] is cu and opts["cu_seqlens_k"] is cu_k
++        assert opts["sliding_window_size"] == 3 and opts["local_v"] is None and opts["sparse_v"] is None
++        return expected, GatherAttnAux(lse=aux.lse)
++
++    assert "gather_attn" in backends.SUPPORTED_OPS
++    backends.register_device_backend("gather_attn", "cpu", handler)
++    out, result_aux = gather_attn(*inputs, kernel_options=options, **kwargs)
++    assert out is expected and result_aux.lse is aux.lse
++    ref, _ = gather_attn(*inputs, impl="reference", **kwargs)
++    torch.testing.assert_close(ref, expected)
++    with pytest.raises(ValueError, match="vendor_option"):
++        gather_attn(*inputs, impl="reference", kernel_options=options, **kwargs)
++    with pytest.raises(ValueError, match="scale"):
++        gather_attn(*inputs, scale=0, kernel_options=options, **kwargs)

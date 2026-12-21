@@ -1,0 +1,77 @@
+diff --git a/tests/unit_tests/cpu/models/deepseek_v4/test_deepseek_v4_dsa.py b/tests/unit_tests/cpu/models/deepseek_v4/test_deepseek_v4_dsa.py
+index 7333779e9fbe8688fab303516323c813600d51dd..bf550d9368b74bb97a60c9dc5e2603dcbcc7cb16 100644
+--- a/tests/unit_tests/cpu/models/deepseek_v4/test_deepseek_v4_dsa.py
++++ b/tests/unit_tests/cpu/models/deepseek_v4/test_deepseek_v4_dsa.py
+@@ -27,6 +27,24 @@ from torchtitan_recipes.tests.models import deepseek_v4 as config_registry
+ 
+ 
+ class TestIndexerSelect(unittest.TestCase):
++    def test_indexer_backend_selection(self):
++        metadata = CompressedSparseAttention.Config(
++            window_size=1, compress_ratio=4, softmax_scale=0.1
++        ).build_attention_metadata(torch.arange(8))
++        target = "torchtitan.models.deepseek_v4.compressor.lightning_indexer"
++        for impl in (None, "reference", "fused"):
++            with self.subTest(impl=impl), patch(target) as select:
++                select.return_value = torch.zeros(1, 8, 1, dtype=torch.int32)
++                indexer = InnerIndexer.Config(ratio=4, topk=1, impl=impl).build()
++                indexer(
++                    torch.randn(8, 4, 64),
++                    torch.randn(2, 64),
++                    torch.ones(8, 4),
++                    attention_metadata=metadata,
++                    return_scores=False,
++                )
++                self.assertEqual(select.call_args.kwargs["impl"], impl or "reference")
++
+     def test_indexer_select_matches_old_topk(self):
+         torch.manual_seed(0)
+         device = torch.device("cpu")
+diff --git a/torchtitan/models/deepseek_v4/compressor.py b/torchtitan/models/deepseek_v4/compressor.py
+index dac9950ca55a265e5e6114a57a32b356207a7819..26bf76d556346432ca32f5a753d4e27f8d5f46dc 100644
+--- a/torchtitan/models/deepseek_v4/compressor.py
++++ b/torchtitan/models/deepseek_v4/compressor.py
+@@ -6,7 +6,7 @@
+ 
+ from dataclasses import dataclass
+ from functools import cache
+-from typing import TYPE_CHECKING
++from typing import Literal, TYPE_CHECKING
+ 
+ import spmd_types as spmd
+ import torch
+@@ -286,11 +286,14 @@ class InnerIndexer(Module):
+     class Config(Module.Config):
+         ratio: int
+         topk: int
++        # Select an installed Attention Gym backend independently of the gather.
++        impl: Literal["fused", "reference"] | None = None
+ 
+     def __init__(self, config: Config):
+         super().__init__()
+         self.ratio = config.ratio
+         self.topk = config.topk
++        self.impl = config.impl
+ 
+     @spmd.no_typecheck()
+     def forward(
+@@ -316,9 +319,7 @@ class InnerIndexer(Module):
+             When requested, ``scores`` holds the selected logits with ``-inf``
+             in unusable slots. Otherwise it has shape ``[T, 0]``.
+         """
+-        # The fused kernels need fp16/bf16 on NVIDIA SM90 or newer and do not
+-        # fall back; CPU, fp32, ROCm, and older GPUs use the reference
+-        # implementation.
++        # Keep the existing SM90 default unless the caller selects a backend.
+         fused = (
+             idx_q.is_cuda
+             and idx_q.dtype in (torch.float16, torch.bfloat16)
+@@ -335,7 +336,7 @@ class InnerIndexer(Module):
+                 compress_ratio=self.ratio,
+                 cu_seqlens=attention_metadata.cu_seq_q,
+                 cu_seqlens_k=attention_metadata.cu_seq_compressed,
+-                impl="fused" if fused else "reference",
++                impl=self.impl or ("fused" if fused else "reference"),
+             ).squeeze(0)
+ 
+         if not return_scores:

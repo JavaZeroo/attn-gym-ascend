@@ -1,0 +1,53 @@
+diff --git a/attn_gym/backends.py b/attn_gym/backends.py
+index 044ff678..e73192c7 100644
+--- a/attn_gym/backends.py
++++ b/attn_gym/backends.py
+@@ -15,6 +15,7 @@ import torch
+ 
+ __all__ = [
+     "ENTRY_POINT_GROUP",
++    "SUPPORTED_OPS",
+     "dispatch_fused",
+     "get_device_backend",
+     "register_device_backend",
+@@ -22,6 +23,9 @@ __all__ = [
+ ]
+ 
+ ENTRY_POINT_GROUP = "attn_gym.backends"
++# Operations whose public implementation consults this registry. Registration
++# stays open to new names so plugins can span multiple Attention Gym releases.
++SUPPORTED_OPS = frozenset({"causal_conv1d", "chunk_gdn", "chunk_kda", "gate_transform", "l2norm"})
+ _HANDLERS: dict[tuple[str, str], Callable[..., Any]] = {}
+ 
+ P = ParamSpec("P")
+diff --git a/docs/developers/external-backends.md b/docs/developers/external-backends.md
+index f7b9ea5e..aab2472a 100644
+--- a/docs/developers/external-backends.md
++++ b/docs/developers/external-backends.md
+@@ -4,6 +4,11 @@ External packages can provide implementations of linear attention operations for
+ PyTorch device types. Register them through the public `attn_gym.backends` module; the
+ `attn_gym._backends` package remains private. The supported operations are listed below.
+ 
++`attn_gym.backends.SUPPORTED_OPS` lists public dispatch sites. A plugin targeting
++several releases can limit registration to these names. Registration accepts
++arbitrary names, so a registered handler by itself cannot establish whether a
++given version calls it.
++
+ ## Policy & Non-Goals
+ 
+ - **No in-tree vendor kernels.** Attention Gym has no CI hardware for Trainium, XPU, TPU or
+diff --git a/test/test_device_backend_registry.py b/test/test_device_backend_registry.py
+index 67247c8d..3b295d9b 100644
+--- a/test/test_device_backend_registry.py
++++ b/test/test_device_backend_registry.py
+@@ -250,3 +250,10 @@ def test_short_conv_dispatch_preserves_options_and_state():
+     assert causal_conv1d(x, weight, impl="reference").shape == x.shape
+     with pytest.raises(ValueError, match="vendor_option"):
+         causal_conv1d(x, weight, impl="reference", kernel_options=options)
++
++
++def test_supported_operations_are_independent_of_installed_handlers():
++    names = {"chunk_gdn", "chunk_kda", "gate_transform", "l2norm", "causal_conv1d"}
++    assert names <= backends.SUPPORTED_OPS
++    backends.register_device_backend("future_op", "cpu", lambda: None)
++    assert "future_op" not in backends.SUPPORTED_OPS

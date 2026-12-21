@@ -1,0 +1,121 @@
+diff --git a/tests/unit_tests/cpu/models/common/test_kda_layout.py b/tests/unit_tests/cpu/models/common/test_kda_layout.py
+new file mode 100644
+index 0000000000..26d67889e2
+--- /dev/null
++++ b/tests/unit_tests/cpu/models/common/test_kda_layout.py
+@@ -0,0 +1,51 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++#
++# This source code is licensed under the BSD-style license found in the
++# LICENSE file in the root directory of this source tree.
++
++from dataclasses import replace
++from unittest.mock import patch
++
++import torch
++from torchtitan.models.common.attention import kda
++
++
++def test_kda_convolution_layout():
++    """Both layouts must preserve projection order, metadata and gradients."""
++    config = kda.InnerKDA.Config(
++        head_dim=128, conv_kernel_size=4, kernel=kda.KDAKernel.Config()
++    )
++    offsets = torch.tensor([0, 2, 2, 5], dtype=torch.int32)
++    xs = [torch.randn(5, 128, requires_grad=True) for _ in range(3)]
++    weights = [torch.randn(128, 1, 4, requires_grad=True) for _ in range(3)]
++
++    def conv(x, weight, *, cu_seqlens, routing):
++        assert cu_seqlens is offsets and routing is None
++        return x * weight.sum((1, 2))
++
++    def mix(q, k, v, *args, **kwargs):
++        return q + 2 * k + 3 * v
++
++    def run(cfg, expected_calls):
++        with patch.object(kda, "require_attn_gym"):
++            inner = cfg.build()
++        with patch.object(
++            inner, "short_convolution", side_effect=conv
++        ) as calls, patch.object(inner, "kda_core", side_effect=mix):
++            out = inner.run_stages(
++                *xs,
++                torch.zeros(5, 1, 128),
++                torch.zeros(5, 1),
++                *weights,
++                torch.zeros(1),
++                torch.zeros(1, 128),
++                cu_seqlens=offsets,
++                routing=None,
++            )
++        assert calls.call_count == expected_calls
++        return (out, *torch.autograd.grad(out.sum(), xs + weights))
++
++    torch.testing.assert_close(
++        run(config, 1), run(replace(config, concat_qkv=False), 3)
++    )
+diff --git a/torchtitan/models/common/attention/kda.py b/torchtitan/models/common/attention/kda.py
+index 788065a9f5..0d681bdc05 100644
+--- a/torchtitan/models/common/attention/kda.py
++++ b/torchtitan/models/common/attention/kda.py
+@@ -142,6 +142,8 @@ class InnerKDA(InnerAttention):
+         head_dim: int
+         conv_kernel_size: int
+         kernel: KDAKernel.Config
++        # Separate convolutions avoid allocating a joint QKV input and weight.
++        concat_qkv: bool = True
+ 
+         def __post_init__(self):
+             if self.head_dim != 128:
+@@ -173,6 +175,7 @@ class InnerKDA(InnerAttention):
+         require_attn_gym(causal_conv1d)
+         super().__init__()
+         self.head_dim = config.head_dim
++        self.concat_qkv = config.concat_qkv
+         self.kernel = config.kernel.build()
+ 
+     def forward(
+@@ -226,22 +229,27 @@ class InnerKDA(InnerAttention):
+         """Run the stages shared by local and context-parallel KDA."""
+         raw_gate_1THK = raw_gate_THK.unsqueeze(0)
+         raw_beta_1TH = raw_beta_TH.unsqueeze(0)
+-        mixed_qkv_1TC = torch.cat(
+-            (query_TC, key_TC, value_TC),
+-            dim=-1,
+-        ).unsqueeze(0)
+-        conv_weight_C1W = torch.cat(
+-            (conv_q_weight_C1W, conv_k_weight_C1W, conv_v_weight_C1W),
+-            dim=0,
+-        )
+-        conv_output_1TC = self.short_convolution(
+-            mixed_qkv_1TC,
+-            conv_weight_C1W,
+-            cu_seqlens=cu_seqlens,
+-            routing=routing,
+-        )
++        projections = (query_TC, key_TC, value_TC)
++        weights = (conv_q_weight_C1W, conv_k_weight_C1W, conv_v_weight_C1W)
++        if self.concat_qkv:
++            conv_output_1TC = self.short_convolution(
++                torch.cat(projections, dim=-1).unsqueeze(0),
++                torch.cat(weights, dim=0),
++                cu_seqlens=cu_seqlens,
++                routing=routing,
++            )
++            q_1TC, k_1TC, v_1TC = conv_output_1TC.chunk(3, dim=-1)
++        else:
++            q_1TC, k_1TC, v_1TC = (
++                self.short_convolution(
++                    x_TC.unsqueeze(0),
++                    weight_C1W,
++                    cu_seqlens=cu_seqlens,
++                    routing=routing,
++                )
++                for x_TC, weight_C1W in zip(projections, weights, strict=True)
++            )
+ 
+-        q_1TC, k_1TC, v_1TC = conv_output_1TC.chunk(3, dim=-1)
+         q_1THK, k_1THK, v_1THV = (
+             tensor.unflatten(-1, (-1, self.head_dim))
+             for tensor in (q_1TC, k_1TC, v_1TC)

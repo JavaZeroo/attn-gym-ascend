@@ -1,0 +1,191 @@
+diff --git a/attn_gym/backends.py b/attn_gym/backends.py
+--- a/attn_gym/backends.py
++++ b/attn_gym/backends.py
+@@ -26,7 +26,18 @@
+ # Operations whose public implementation consults this registry. Registration
+ # stays open to new names so plugins can span multiple Attention Gym releases.
+ SUPPORTED_OPS = frozenset(
+-    {"causal_conv1d", "chunk_gdn", "chunk_kda", "gate_transform", "gather_attn", "l2norm", "lightning_indexer"}
++    {
++        "causal_conv1d",
++        "causal_conv1d_decode",
++        "chunk_gdn",
++        "chunk_kda",
++        "gate_transform",
++        "gather_attn",
++        "l2norm",
++        "lightning_indexer",
++        "recurrent_gdn_decode",
++        "recurrent_kda_decode",
++    }
+ )
+ _HANDLERS: dict[tuple[str, str], Callable[..., Any]] = {}
+ 
+diff --git a/attn_gym/linear/gdn/api.py b/attn_gym/linear/gdn/api.py
+--- a/attn_gym/linear/gdn/api.py
++++ b/attn_gym/linear/gdn/api.py
+@@ -522,7 +522,10 @@
+     scale = resolve_scale(scale, key_dim)
+ 
+     out = resolve_decode_out(packed_qkv, out, (1, num_tokens, heads, value_dim))
+-    return recurrent_decode_forward(
++    return dispatch_fused(
++        "recurrent_gdn_decode",
++        packed_qkv.device,
++        recurrent_decode_forward,
+         packed_qkv,
+         raw_gate,
+         raw_beta,
+diff --git a/attn_gym/linear/kda/api.py b/attn_gym/linear/kda/api.py
+--- a/attn_gym/linear/kda/api.py
++++ b/attn_gym/linear/kda/api.py
+@@ -640,7 +640,10 @@
+ 
+     out = resolve_decode_out(packed_qkv, out, (1, batch, heads, value_dim))
+ 
+-    return _fused_recurrent_decode_forward(
++    return dispatch_fused(
++        "recurrent_kda_decode",
++        packed_qkv.device,
++        _fused_recurrent_decode_forward,
+         packed_qkv,
+         raw_gate,
+         raw_beta,
+diff --git a/attn_gym/linear/short_conv/api.py b/attn_gym/linear/short_conv/api.py
+--- a/attn_gym/linear/short_conv/api.py
++++ b/attn_gym/linear/short_conv/api.py
+@@ -350,8 +350,21 @@
+     decode launches]). Triton launches are ordinary.
+     """
+     selected_impl = resolve_impl(impl)
++    require_inference_only((x, weight, state), _inference_only_message("causal_conv1d_decode"))
++    if selected_impl is Impl.FUSED:
++        handler = get_device_backend("causal_conv1d_decode", x.device.type)
++        if handler is not None:
++            validate_decode_inputs(x, weight, state, state_indices, has_initial_state)
++            return handler(
++                x,
++                weight,
++                state,
++                state_indices=state_indices,
++                has_initial_state=has_initial_state,
++                activation=activation,
++                kernel_options=kernel_options,
++            )
+     options = resolve_kernel_options(kernel_options, DECODE_KERNEL_OPTION_SPEC, op_name="causal_conv1d_decode")
+-    require_inference_only((x, weight, state), _inference_only_message("causal_conv1d_decode"))
+     # The custom ops check the tensor contract and the schedule.
+     match _select_backend(
+         selected_impl, options["backend"], x, "causal_conv1d_decode", batch_invariant=options["batch_invariant"]
+diff --git a/attn_gym/linear/short_conv/validation.py b/attn_gym/linear/short_conv/validation.py
+--- a/attn_gym/linear/short_conv/validation.py
++++ b/attn_gym/linear/short_conv/validation.py
+@@ -66,7 +66,10 @@
+     """
+     if state.dtype != x.dtype or state.device != x.device:
+         raise ValueError("state must match x dtype and be on x.device")
+-    if layout_overlaps(state.shape, state.stride()):
++    # Compact [W - 1, C] rows, including padded pools, need no sorting of symbolic strides.
++    compact = state.ndim == 3 and state.stride()[1:] == (state.shape[2], 1)
++    disjoint = compact and state.stride(0) >= state.shape[1] * state.shape[2]
++    if not disjoint and layout_overlaps(state.shape, state.stride()):
+         raise ValueError("state slots must not overlap")
+ 
+ 
+diff --git a/docs/developers/external-backends.md b/docs/developers/external-backends.md
+--- a/docs/developers/external-backends.md
++++ b/docs/developers/external-backends.md
+@@ -151,3 +151,21 @@
+ 
+ The reference branch keeps its existing built-in `kernel_options` validation separately. This
+ preserves reference validation errors without imposing CUDA options on external fused backends.
++
++## One-token decode
++
++The `recurrent_gdn_decode` and `recurrent_kda_decode` hooks receive the existing validated
++launcher inputs in positional order. Both begin with packed QKV, raw gate, raw beta, A_log,
++dt_bias, the state pool, slot ids and optional initial-state mask. GDN then receives the
++speculative descriptor, output, scale and batch-invariant flag. KDA instead receives output,
++lower bound, whether the bound applies, scale and batch-invariant flag. Each handler must reject
++unsupported options, gradient tracking and aliasing before writing. Return the supplied output
++object and advance only live slots. CUDA kernels keep their existing selection and validation.
++
++`causal_conv1d_decode` passes x, weight and the history pool followed by keyword arguments
++`state_indices`, `has_initial_state`, `activation` and the raw `kernel_options`. The reference
++implementation bypasses dispatch. Implicit convolution slots include zero. For explicit
++routes, nonpositive slots yield zero output and leave the pool unchanged. A false initial
++state mask starts each active sequence from zero even if its old slot contains NaNs.
++Convolution implementations must check for storage aliasing inside the opaque operation
++before mutating state. Only structural checks run in the graph-visible wrapper.
+diff --git a/test/test_device_backend_registry.py b/test/test_device_backend_registry.py
+--- a/test/test_device_backend_registry.py
++++ b/test/test_device_backend_registry.py
+@@ -331,3 +331,68 @@
+         gather_attn(*inputs, impl="reference", kernel_options=options, **kwargs)
+     with pytest.raises(ValueError, match="scale"):
+         gather_attn(*inputs, scale=0, kernel_options=options, **kwargs)
++
++
++@pytest.mark.parametrize("family", ["gdn", "kda"])
++def test_decode_uses_resolved_output_and_scale(family):
++    from attn_gym.linear import recurrent_gdn_decode, recurrent_kda_decode
++
++    operation = recurrent_gdn_decode if family == "gdn" else recurrent_kda_decode
++    name = f"recurrent_{family}_decode"
++    assert name in backends.SUPPORTED_OPS
++    calls = []
++
++    def handler(*args):
++        calls.append(args)
++        output = args[9 if family == "gdn" else 8]
++        output.zero_()
++        return output
++
++    backends.register_device_backend(name, "cpu", handler)
++    qkv = torch.randn(TOKENS, 3 * HEADS * DIM, dtype=torch.bfloat16)
++    beta = torch.randn(1, TOKENS, HEADS)
++    gate = beta if family == "gdn" else torch.randn(1, TOKENS, HEADS, DIM)
++    a = torch.zeros(HEADS)
++    bias = a if family == "gdn" else torch.zeros(HEADS, DIM)
++    state = torch.randn(TOKENS + 1, HEADS, DIM, DIM)
++    slots = torch.arange(1, TOKENS + 1, dtype=torch.int32)
++    initial = torch.zeros(TOKENS, dtype=torch.bool)
++    out = torch.empty(1, TOKENS, HEADS, DIM, dtype=qkv.dtype)
++    args = (qkv, gate, beta, a, bias, state, slots)
++    with pytest.raises(ValueError, match="out"):
++        operation(*args, out=out[:, :2])
++    assert not calls
++    assert operation(*args, has_initial_state=initial, out=out) is out
++    assert len(calls) == 1
++    got = calls[0]
++    assert all(x is y for x, y in zip(got[:8], (*args, initial), strict=True))
++    assert got[-2:] == (DIM**-0.5, False)
++    if family == "kda":
++        assert got[9:11] == (-5.0, True)
++    else:
++        assert got[8] is None
++
++
++def test_conv_decode_validates_before_mutation_and_reference_bypasses_plugin():
++    from attn_gym.linear import causal_conv1d_decode
++
++    seen = []
++
++    def handler(x, w, state, **kwargs):
++        seen.append(kwargs)
++        return x
++
++    assert "causal_conv1d_decode" in backends.SUPPORTED_OPS
++    backends.register_device_backend("causal_conv1d_decode", "cpu", handler)
++    x = torch.randn(4, 32)
++    w = torch.randn(32, 4)
++    state = torch.zeros(5, 3, 32)
++    slots = torch.arange(1, 5, dtype=torch.int32)
++    with pytest.raises(ValueError, match="state"):
++        causal_conv1d_decode(x, w, state[:, :2], state_indices=slots)
++    causal_conv1d_decode(x, w, state, state_indices=slots, impl="reference")
++    assert not seen
++    assert causal_conv1d_decode(x, w, state, state_indices=slots, activation="silu") is x
++    assert len(seen) == 1
++    assert seen[0]["state_indices"] is slots
++    assert seen[0]["activation"] == "silu" and seen[0]["kernel_options"] is None

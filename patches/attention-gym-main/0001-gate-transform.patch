@@ -1,0 +1,163 @@
+diff --git a/attn_gym/linear/_delta_rule/gate.py b/attn_gym/linear/_delta_rule/gate.py
+index 8ae4edf4..3befc99a 100644
+--- a/attn_gym/linear/_delta_rule/gate.py
++++ b/attn_gym/linear/_delta_rule/gate.py
+@@ -16,12 +16,14 @@ to per-head ``[B, T, H]`` or per-channel ``[B, T, H, D]`` gates.
+ from __future__ import annotations
+ 
+ import importlib
++from collections.abc import Mapping
+ from numbers import Real
+ from sys import float_info
+ 
+ import torch
+ import torch.nn.functional as F
+ 
++from attn_gym.backends import get_device_backend
+ from attn_gym.linear.types import GateTransform, Impl, resolve_gate_transform, resolve_impl
+ from attn_gym.types import BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions, validate_kernel_options
+ 
+@@ -181,7 +183,7 @@ def gate_transform(
+     lower_bound: float | None = None,
+     fastmath: bool = True,
+     impl: Impl | str = Impl.FUSED,
+-    kernel_options: BatchInvariantOptions | None = None,
++    kernel_options: BatchInvariantOptions | Mapping[str, object] | None = None,
+ ) -> torch.Tensor:
+     """Map raw gate projections to per-token natural-log decays.
+ 
+@@ -203,7 +205,8 @@ def gate_transform(
+         fastmath: Allow approximate amplitude, sigmoid, and softplus math (default ``True``).
+             ``False`` selects non-fast primitives for forward and backward. The reference
+             implementation uses normal PyTorch math for either value.
+-        impl: ``"reference"`` uses ordinary PyTorch. ``"fused"`` uses Triton kernels for both
++        impl: ``"reference"`` uses ordinary PyTorch. ``"fused"`` uses a registered device handler when available.
++            The built-in implementation uses Triton kernels for both
+             kinds and gate shapes on every CUDA architecture and requires FP16, BF16, or FP32
+             ``raw_gate``.
+         kernel_options: The fused forward and raw-gate gradient are already pointwise, so
+@@ -213,13 +216,26 @@ def gate_transform(
+     Raises:
+         ValueError: On shape, ``lower_bound``, or unsupported fused configurations.
+     """
+-    validate_kernel_options(kernel_options, BATCH_INVARIANT_OPTION_SPEC, op_name="gate_transform")
+     kind = resolve_gate_transform(kind)
+     _validate_gate_inputs(raw_gate, A_log, dt_bias)
+     lower_bound = _validate_lower_bound(kind, lower_bound)
+     if not isinstance(fastmath, bool):
+         raise TypeError(f"fastmath must be bool, got {type(fastmath).__name__}")
+-    if resolve_impl(impl) is Impl.REFERENCE:
++    selected_impl = resolve_impl(impl)
++    if selected_impl is Impl.FUSED:
++        handler = get_device_backend("gate_transform", raw_gate.device.type)
++        if handler is not None:
++            return handler(
++                raw_gate,
++                A_log,
++                dt_bias,
++                kind=kind.value,
++                lower_bound=lower_bound if kind is GateTransform.BOUNDED else None,
++                fastmath=fastmath,
++                kernel_options=kernel_options,
++            )
++    validate_kernel_options(kernel_options, BATCH_INVARIANT_OPTION_SPEC, op_name="gate_transform")
++    if selected_impl is Impl.REFERENCE:
+         return _gate_transform_reference(raw_gate, A_log, dt_bias, kind, lower_bound)
+ 
+     if raw_gate.dtype not in _SUPPORTED_FUSED_DTYPES or not raw_gate.is_cuda:
+diff --git a/attn_gym/linear/kda/gate.py b/attn_gym/linear/kda/gate.py
+index efce402b..cd84e13e 100644
+--- a/attn_gym/linear/kda/gate.py
++++ b/attn_gym/linear/kda/gate.py
+@@ -8,6 +8,8 @@
+ 
+ from __future__ import annotations
+ 
++from collections.abc import Mapping
++
+ import torch
+ 
+ from attn_gym.linear._delta_rule.gate import gate_transform
+@@ -23,7 +25,7 @@ def bound_gate(
+     lower_bound: float = -5.0,
+     fastmath: bool = True,
+     impl: Impl | str = Impl.FUSED,
+-    kernel_options: BatchInvariantOptions | None = None,
++    kernel_options: BatchInvariantOptions | Mapping[str, object] | None = None,
+ ) -> torch.Tensor:
+     """Map projection outputs to bounded per-channel natural-log decays.
+ 
+@@ -42,8 +44,8 @@ def bound_gate(
+         fastmath: Allow approximate gating exponentials (default ``True``). ``False`` selects
+             non-fast forward and backward math. Reference execution uses normal PyTorch math
+             for either value; ``chunk_kda`` has its own flag.
+-        impl: ``"reference"`` uses ordinary PyTorch. ``"fused"`` uses private kernels (see
+-            ``gate_transform``) and requires FP16, BF16, or FP32 logits.
++        impl: ``"reference"`` uses ordinary PyTorch. ``"fused"`` dispatches through ``gate_transform``.
++            Its built-in kernels require FP16, BF16, or FP32 logits.
+         kernel_options: ``batch_invariant`` follows ``gate_transform``.
+     """
+     if raw_gate.ndim != 4:
+diff --git a/docs/developers/external-backends.md b/docs/developers/external-backends.md
+index 6b6d968c..9521c131 100644
+--- a/docs/developers/external-backends.md
++++ b/docs/developers/external-backends.md
+@@ -1,8 +1,8 @@
+ # External Backends
+ 
+-External packages can provide fused implementations of `chunk_kda` and `chunk_gdn` for other
++External packages can provide implementations of linear attention operations for other
+ PyTorch device types. Register them through the public `attn_gym.backends` module; the
+-`attn_gym._backends` package remains private. Other operations do not yet consult this registry.
++`attn_gym._backends` package remains private. The supported operations are listed below.
+ 
+ ## Policy & Non-Goals
+ 
+@@ -71,11 +71,12 @@ Handlers are invoked with a fixed call shape after shared semantic validation:
+ 
+ - **`chunk_gdn`:** `handler(q, k, v, gate, beta, initial_state, *, cu_seqlens, scale, output_final_state, kernel_options)`
+ - **`chunk_kda`:** `handler(q, k, v, gate, beta, initial_state, *, cu_seqlens, scale, output_final_state, fastmath, kernel_options)`
++- **`gate_transform`** (including `bound_gate`) calls `handler(raw_gate, A_log, dt_bias, *, kind, lower_bound, fastmath, kernel_options)`. The kind is a string and softplus has no lower bound (`None`).
+ 
+ `scale` is resolved to a float, `gate` / `beta` / `initial_state` arrive uncast, and
+ `kernel_options` is the original mapping or `None` (not a CUDA-normalized options object).
+ For example, a plugin may accept `{"neuron_lnc": 2}` even though the built-in CUDA validator
+-rejects that key. The handler must return the same `(output, final_state)` tuple as the public
++rejects that key. The handler must return the same result as the public
+ operation and implement its mathematical, state, and autograd contracts. Built-in `"cuda"` cannot
+ be overridden through `register_device_backend`.
+ 
+diff --git a/test/test_device_backend_registry.py b/test/test_device_backend_registry.py
+index 7ed57112..29ccff34 100644
+--- a/test/test_device_backend_registry.py
++++ b/test/test_device_backend_registry.py
+@@ -169,3 +169,29 @@ def test_entry_point_loading_warns_on_broken_plugin_and_runs_on_import(monkeypat
+         check=False,
+     )
+     assert proc.returncode == 0, proc.stderr
++
++
++def test_gate_dispatch_covers_bound_gate():
++    from attn_gym.linear import gate_transform
++    from attn_gym.linear.kda import bound_gate
++
++    raw = torch.randn(1, 5, 2, 4)
++    a_log, bias = torch.randn(2), torch.randn(2, 4)
++    options = {"vendor_option": 7}
++    calls = []
++
++    def handler(x, a, b, *, kind, lower_bound, fastmath, kernel_options):
++        calls.append((kind, lower_bound, fastmath, kernel_options))
++        return x
++
++    backends.register_device_backend("gate_transform", "cpu", handler)
++    assert bound_gate(raw, a_log, bias, lower_bound=-3, fastmath=False, kernel_options=options) is raw
++    assert gate_transform(raw, a_log, bias, kind="softplus") is raw
++    assert calls == [("bounded", -3.0, False, options), ("softplus", None, True, None)]
++    assert calls[0][-1] is options
++    with pytest.raises(ValueError, match="lower_bound"):
++        bound_gate(raw, a_log, bias, lower_bound=1)
++    with pytest.raises(ValueError, match="vendor_option"):
++        bound_gate(raw, a_log, bias, impl="reference", kernel_options=options)
++    assert bound_gate(raw, a_log, bias, impl="reference") is not raw
++    assert len(calls) == 2
